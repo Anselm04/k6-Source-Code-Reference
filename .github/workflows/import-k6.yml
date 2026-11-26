@@ -1,0 +1,52 @@
+name: Import k6 reference
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-k6.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    if: github.repository == 'Anselm04/k6-Source-Code-Reference' && github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" fetch --depth 1 https://github.com/grafana/k6.git 6d021433ff6b5de0ff78dfa44dc9f332a0f13087
+          git -C "$RUNNER_TEMP/upstream" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/upstream" rev-parse HEAD^{tree})" = 7dad177e05b286f2698d620341a13ae86c99f0f2
+          python3 - <<'PY'
+          import os, subprocess, pathlib, shutil
+          src=pathlib.Path(os.environ['RUNNER_TEMP'])/'upstream'
+          entries=subprocess.check_output(['git','-C',str(src),'ls-tree','-rz','HEAD']).split(b'\0')
+          count=0
+          for entry in entries:
+              if not entry: continue
+              meta,raw=entry.split(b'\t',1)
+              mode,kind,sha=meta.split()
+              p=os.fsdecode(raw)
+              if p.startswith('.github/workflows/') or p in ('.github/dependabot.yml','.github/dependabot.yaml') or kind!=b'blob' or mode==b'120000': continue
+              dest=pathlib.Path(p)
+              dest.parent.mkdir(parents=True,exist_ok=True)
+              data=subprocess.check_output(['git','-C',str(src),'cat-file','blob',sha.decode()])
+              dest.write_bytes(data)
+              dest.chmod(0o755 if mode==b'100755' else 0o644)
+              actual=subprocess.check_output(['git','hash-object','--no-filters',str(dest)]).strip()
+              assert actual==sha,p
+              subprocess.run(['git','hash-object','-w','--no-filters',str(dest)],check=True,stdout=subprocess.DEVNULL)
+              subprocess.run(['git','update-index','--add','--cacheinfo',mode.decode(),sha.decode(),p],check=True)
+              assert subprocess.check_output(['git','rev-parse',':'+p]).strip()==sha,p
+              count+=1
+          print(f'Verified {count} upstream files')
+          PY
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git diff --cached --quiet && exit 0
+          git commit -m "Import verified upstream k6 reference"
+          git push origin HEAD:main
